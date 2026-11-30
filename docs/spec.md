@@ -52,7 +52,7 @@ collector（24/7，每 10 分鐘）──寫入──▶ data/occupancy.csv ─�
 | 指令 | 進入點 | 用途 |
 | --- | --- | --- |
 | `uv run collector` / `uv run collector --once` | `ntu_gym_tracker.collector:main` | 收集器（常駐 / 只跑一輪） |
-| `uv run daily-check` / `uv run daily-check --dry-run` | `ntu_gym_tracker.daily_check:main` | 自動檢查休館公告 |
+| `uv run daily-check` / `uv run daily-check --dry-run` | `ntu_gym_tracker.daily_check:main` | 自動登記清潔日、檢查休館公告 |
 | `uv run csv-tool <schema\|query\|exec> ...` | `ntu_gym_tracker.csv_tool:main` | 用 SQL 手動修改 CSV |
 | `uv run uvicorn ntu_gym_tracker.app:app` | `ntu_gym_tracker.app:app` | 網頁（ASGI app，由 uvicorn 啟動） |
 
@@ -185,7 +185,14 @@ gym,2026-08-17,2026-09-29,整修
 
 ws3 上的 cron 每天 07:30（開館前）和 22:30（閉館後）各跑一次。隔天休館的公告通常前一晚才貼。
 
-1. **讀公告**：首頁「新訊與公告」每則都有固定編號（`/news/?K=<id>`）。處理過的編號記在
+1. **每月清潔日**（固定規則，不用 AI）：每月**第四個星期一**兩館都休館清潔。只在每月 **1 號**執行：
+   算出當月的第四個星期一，若 `closures.csv` 還沒完全涵蓋，就加一列 `,<日期>,,每月清潔`（`venue_id` 留空 = 兩館）。
+   - 規則寫在 `daily_check.py` 的常數（`CLEANING_WEEKDAY`、`CLEANING_NTH`、`CLEANING_VENUE`、`CLEANING_REASON`）。
+   - 1 號的兩輪都會檢查，所以 07:30 那輪沒跑到，22:30 會補上；已涵蓋（例如當天剛好是已登記的國定假日）就不重複加。
+   - 只在 1 號加，不是每天檢查：某個月清潔取消時，手動刪掉那一列後不會被加回來。
+     代價是 1 號兩輪都沒跑（工作站整天停機）時那個月不會自動加，要手動補。
+   - 不需要 `claude` CLI，所以即使讀公告失敗也照常執行。
+2. **讀公告**：首頁「新訊與公告」每則都有固定編號（`/news/?K=<id>`）。處理過的編號記在
    `announcements_seen.json`；沒有新公告就**完全不呼叫 AI**。首頁只列最近約 7 則，一天兩次夠用。
    - Python 負責抓公告內文（搜尋表單的「清除」按鈕到「相關連結」之間）和所有 `/edimg/` 圖片——
      每月的營業公告常常只有一張行事曆圖，沒有文字。
@@ -197,12 +204,12 @@ ws3 上的 cron 每天 07:30（開館前）和 22:30（閉館後）各跑一次�
      這麼嚴格是因為風險不對稱：誤加一天休館會讓收集器整天不爬，那天的資料永遠補不回來；
      漏加只會留下事後可以清掉的資料。
    - 解析成功後才把編號標成已讀，所以呼叫失敗下一輪會重試。
-2. **回填**（固定規則，不用 AI）：最近 `RECONCILE_DAYS`（7）天內的休館日，若該館還有不是 `venue_closed`
+3. **回填**（固定規則，不用 AI）：最近 `RECONCILE_DAYS`（7）天內的休館日，若該館還有不是 `venue_closed`
    的列（代表登記前就被正常爬了），整天的列換成一筆開館時刻的休館標記，放在原本第一筆的位置（保持時間順序）。
    - 完全沒有資料的日子不動——07:30 那輪今天還沒有資料，收集器到開館時刻會自己寫標記。
    - 先備份，寫到暫存檔再 `os.replace`；取代前再檢查一次 mtime，若收集器剛好寫入就跳過，下一輪再做。
      重跑結果相同。
-3. **Commit**：休館名單或人數資料有變時，`git commit -- <三個資料檔>`，訊息為 `[Auto] ...`。
+4. **Commit**：休館名單或人數資料有變時，`git commit -- <三個資料檔>`，訊息為 `[Auto] ...`。
    用 pathspec 所以只會 commit 這三個檔，即使有其他已 stage 的變更。**不會 push。**
 
 - `claude` CLI：先找 `PATH`，找不到就用 VS Code 擴充套件內附的

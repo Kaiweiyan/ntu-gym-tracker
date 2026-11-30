@@ -3,6 +3,10 @@
     uv run daily-check             # check, reconcile, commit
     uv run daily-check --dry-run   # report only, change nothing
 
+0. Monthly cleaning. On the 1st of each month, both venues' fixed cleaning
+   day (the 4th Monday, see `CLEANING_*`) is added to `data/closures.csv`
+   unless it's already covered. Only on the 1st, so deleting a cancelled
+   month's row by hand sticks. A fixed rule — no Claude involved.
 1. Announcements. The official homepage lists 新訊與公告, each with a stable
    id (`/news/?K=163`). Ids already handled live in
    `data/announcements_seen.json`; when nothing is new, Claude is never
@@ -59,6 +63,13 @@ DATA_FILES = ["data/closures.csv", "data/occupancy.csv", "data/announcements_see
 RECONCILE_DAYS = 7
 CLAUDE_TIMEOUT_SECONDS = 300
 
+# Monthly cleaning day: the CLEANING_NTH-th CLEANING_WEEKDAY (Mon=0) of each
+# month, for CLEANING_VENUE ("" = every venue). Registered on the 1st.
+CLEANING_WEEKDAY = 0
+CLEANING_NTH = 4
+CLEANING_VENUE = ""
+CLEANING_REASON = "每月清潔"
+
 VENUE_IDS = set(VENUE_ID_BY_NAME.values())
 VENUE_NAMES = {vid: name for name, vid in VENUE_ID_BY_NAME.items()}
 NEWS_ID = re.compile(r"/news/\?K=(\d+)")
@@ -91,6 +102,31 @@ Announcements:
 
 def log(msg: str) -> None:
     print(f"[{now_taipei():%Y-%m-%d %H:%M}] {msg}", flush=True)
+
+
+# --- 0. monthly cleaning day -------------------------------------------------
+
+
+def nth_weekday(year: int, month: int, weekday: int, n: int) -> date:
+    """The n-th `weekday` (Mon=0) of a month, e.g. the 4th Monday."""
+    first = date(year, month, 1)
+    return first + timedelta(days=(weekday - first.weekday()) % 7 + 7 * (n - 1))
+
+
+def add_monthly_cleaning(today: date, dry_run: bool) -> list[str]:
+    """On the 1st, register this month's cleaning day. Returns the closures
+    added (for the commit message), like `check_announcements`."""
+    if today.day != 1:
+        return []
+    day = nth_weekday(today.year, today.month, CLEANING_WEEKDAY, CLEANING_NTH)
+    label = f"{CLEANING_VENUE or '兩館'} {day} {CLEANING_REASON}"
+    if _already_covered(CLEANING_VENUE, day, day):
+        log(f"monthly cleaning already registered: {label}")
+        return []
+    log(f"{'would add' if dry_run else 'adding'} monthly cleaning: {label}")
+    if not dry_run:
+        append_closures([(CLEANING_VENUE, day, day, CLEANING_REASON)])
+    return [label]
 
 
 def _get(path: str) -> httpx.Response:
@@ -359,9 +395,10 @@ def main() -> None:
 
     today = now_taipei().date()
     log(f"daily check start{' (dry run)' if args.dry_run else ''}")
-    added: list[str] = []
+    # Cleaning first, so an announcement repeating it counts as already covered.
+    added = add_monthly_cleaning(today, args.dry_run)
     try:
-        added = check_announcements(today, args.dry_run)
+        added += check_announcements(today, args.dry_run)
     except Exception as exc:  # network/CLI trouble must not block reconciliation
         log(f"announcement check failed: {type(exc).__name__}: {exc}")
     fixed = reconcile(today, args.dry_run)

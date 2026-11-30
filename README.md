@@ -177,16 +177,19 @@ scripts/run_daily_check.sh               # what cron runs; appends to logs/daily
 uv run daily-check --dry-run             # report what it would do, change nothing
 ```
 
-1. **Announcements**: reads the official homepage's 新訊與公告 list. Each announcement has a
+1. **Monthly cleaning day**: both venues close for cleaning on the 4th Monday of every month.
+   On the 1st, that month's date is added to `data/closures.csv` (fixed rule, no AI) unless
+   it's already there. Delete the row by hand if a month's cleaning is cancelled.
+2. **Announcements**: reads the official homepage's 新訊與公告 list. Each announcement has a
    stable id (`/news/?K=163`); ids already handled are in `data/announcements_seen.json`, so
    on a day with nothing new, no AI call is made at all. New announcements (text *and* images
    — a monthly notice is usually just a calendar picture) go to a headless Claude Code run
    that can only read those files and must answer in JSON; the script validates its answer
    before adding any closure to `data/closures.csv`.
-2. **Reconcile**: rows scraped on a declared closure day (within the last 7 days) — i.e. before
+3. **Reconcile**: rows scraped on a declared closure day (within the last 7 days) — i.e. before
    the closure was registered — are replaced by one `venue_closed` marker, exactly what the
    collector would have written had it known in time. `occupancy.csv` is backed up first.
-3. **Commit**: if anything changed, the data files are committed as `[Auto] ...` (never pushed),
+4. **Commit**: if anything changed, the data files are committed as `[Auto] ...` (never pushed),
    so every automated edit can be reviewed and reverted.
 
 Setup: the crontab entries are in `scripts/run_daily_check.sh`'s header. It needs the
