@@ -20,6 +20,7 @@ dependencies = [
 collector = "ntu_gym_tracker.collector:main"
 daily-check = "ntu_gym_tracker.daily_check:main"
 csv-tool = "ntu_gym_tracker.csv_tool:main"
+backtest = "ntu_gym_tracker.backtest:main"
 
 # A build backend makes uv install the project itself (editable), which is
 # what puts the [project.scripts] commands on the venv's PATH.

@@ -52,15 +52,29 @@ def _load_csv(path) -> pd.DataFrame:
 
 
 def _occupancy_ok() -> pd.DataFrame:
-    """Occupancy rows that carry a real count.
+    """Occupancy rows that carry a count, for the live cards and venue list.
 
-    Keeps "ok" readings and the count=0 "closed" markers (both have a non-null
-    count); drops fetch/parse-error rows (null count).
+    Keeps "ok" readings and the count=0 open/close markers (so the card reads
+    0 right at opening instead of last night's number); drops every
+    null-count status. Averages and forecasts use `_readings()` instead.
     """
     df = _load_csv(CSV_PATH)
     if df.empty:
         return df
     return df.dropna(subset=["current_count"])
+
+
+def _readings() -> pd.DataFrame:
+    """Only real "ok" readings — for averages, forecasts and the backtest.
+
+    The open/close markers are bookkeeping, not measurements, so they're
+    left out (otherwise every day's first and last slot averages to 0).
+    A whitelist, so any future "doesn't count" status is excluded too.
+    """
+    df = _load_csv(CSV_PATH)
+    if df.empty:
+        return df
+    return df.loc[df["source_status"] == "ok"].dropna(subset=["current_count"])
 
 
 def list_venues() -> list[dict]:
@@ -93,6 +107,7 @@ def get_current() -> list[dict]:
     df = _occupancy_ok()
     if df.empty:
         return []
+    readings = _readings()
 
     out = []
     for _, group in df.groupby("venue_id"):
@@ -100,10 +115,10 @@ def get_current() -> list[dict]:
         # "Scalar" typing noise on the arithmetic / int() below).
         row: Any = group.sort_values("scraped_at").iloc[-1].to_dict()
         # Typical count at this weekday+hour across all history for this venue.
-        same_slot = df.loc[
-            (df["venue_id"] == row["venue_id"])
-            & (df["weekday"] == row["weekday"])
-            & (df["hour"] == row["hour"]),
+        same_slot = readings.loc[
+            (readings["venue_id"] == row["venue_id"])
+            & (readings["weekday"] == row["weekday"])
+            & (readings["hour"] == row["hour"]),
             "current_count",
         ]
         typical = _mean(same_slot)
@@ -134,10 +149,10 @@ def get_profile(venue_id: str, days: int = 7) -> dict:
     daily curve aligned to the collector's 10-min cadence.
     """
     empty = {"slots": [], "counts": []}
-    df = _for_venue_since(_occupancy_ok(), venue_id, days)
+    df = _for_venue_since(_readings(), venue_id, days)
     if df.empty:
         return empty
-    means = forecast_model.slot_means(df)
+    means = forecast_model.slot_agg(df)
     return {
         "slots": list(means.keys()),
         "counts": list(means.values()),
@@ -150,7 +165,7 @@ def get_forecast(venue_id: str, day: str = "today") -> dict:
     Resolves this venue's readings, then delegates the actual forecast
     assembly to `forecast_model.forecast()`.
     """
-    df = _occupancy_ok()
+    df = _readings()
     df = df.loc[df["venue_id"] == venue_id] if not df.empty else df
     if df.empty:
         return forecast_model.empty_forecast()

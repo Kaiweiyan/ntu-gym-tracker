@@ -13,9 +13,9 @@ class Observation:
     manually declared closure today (see `closures.py`), we still record a
     row (with `source_status` set accordingly) but leave it None instead of
     guessing 0 — this keeps the row excluded from historical
-    aggregates/forecasts. The open/close boundary ticks are the one
-    exception: they deliberately use a real `0`, not None, so a chart line
-    can return to 0 at close (see `scraper.zero_observation`).
+    aggregates/forecasts. The open/close boundary ticks use a real `0` so the
+    live card reads 0 at opening (see `scraper.zero_observation`); they're
+    still excluded from aggregates, which only use "ok" rows.
     `optimal_count` / `max_capacity` are fixed per venue and live in
     `config.VENUE_CAPACITY` instead of being carried per-row.
     """

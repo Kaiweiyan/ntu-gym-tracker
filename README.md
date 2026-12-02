@@ -45,8 +45,8 @@ The occupancy numbers are server-rendered in the page's HTML, so a plain HTTP GE
 - **中文 / English and light / dark modes**, switchable from the header and
   remembered by the browser.
 - **Opening-hours aware** collection: a single `count=0` marker is recorded at the
-  open and close ticks (kept distinct via `source_status` so it can be excluded
-  from training); failed fetches are recorded as rows, never as a misleading `0`.
+  open and close ticks (kept distinct via `source_status`; averages and forecasts only
+  use real `ok` readings); failed fetches are recorded as rows, never as a misleading `0`.
 - **Manually declared closures** (holidays, typhoon days, maintenance), per
   venue: a hand-maintained calendar (`data/closures.csv`) the collector
   checks before every scrape, so a declared venue is never scraped that day
@@ -195,25 +195,45 @@ uv run daily-check --dry-run             # report what it would do, change nothi
 Setup: the crontab entries are in `scripts/run_daily_check.sh`'s header. It needs the
 `claude` CLI — on `PATH`, or the one bundled with the VS Code extension (found automatically).
 
+## Comparing forecast strategies (`backtest`)
+
+The forecast strategies (`forecast_model._STRATEGIES`, picked by `config.FORECAST_METHOD`)
+are compared by a walk-forward backtest: each semester day is predicted from the data
+*before* it only, through the same code the dashboard uses, and scored against what was
+actually recorded. Read-only. The default, `same_term_weekday_weighted` (same term and
+weekday, recent weeks weighted higher), scored best and is the baseline a new model has to beat.
+
+```bash
+uv run backtest                                   # both venues, every strategy
+uv run backtest --venue gym --start 2026-10-05    # one venue, from a given day
+uv run backtest --strategies last_week,same_term_weekday_median --weekly   # + MAE per week
+```
+
+It prints, per venue, each strategy's MAE (people), MAE at peak times, bias (positive =
+over-forecast) and coverage. Semester dates come from `data/academic_calendar.csv`
+(from the registrar's official calendar; updated once a year), so strategies can compare
+a day only with days of the same term.
+
 ## Project structure
 
 ```
 ntu_gym_tracker/      # all Python code:
                       #   app (FastAPI: JSON API + dashboard), collector, daily_check, csv_tool,
-                      #   config, scraper, parser, hours, closures, storage, models,
-                      #   data_access, forecast_model, i18n
+                      #   backtest, config, scraper, parser, hours, closures, academic_calendar,
+                      #   storage, models, data_access, forecast_model, i18n
 templates/ static/    # Jinja2 templates, CSS, favicon
 scripts/              # cron wrappers + systemd unit
 data/                 # occupancy.csv (the data store), closures.csv (closure calendar),
-                      # announcements_seen.json (announcements daily-check has read)
+                      # announcements_seen.json (announcements daily-check has read),
+                      # academic_calendar.csv (semester dates)
 docs/                 # 中文: spec.md (current design + project rules), plan.md (open proposals),
                       # CHANGELOG.md (release history), settings.md (settings overview),
                       # git-style.md (commit format)
 ```
 
-The three command-line tools are registered in `pyproject.toml` (`[project.scripts]`), so
-`uv sync` installs them into the venv and they run as `uv run collector`, `uv run daily-check`
-and `uv run csv-tool`.
+The four command-line tools are registered in `pyproject.toml` (`[project.scripts]`), so
+`uv sync` installs them into the venv and they run as `uv run collector`, `uv run daily-check`,
+`uv run csv-tool` and `uv run backtest`.
 
 ## Roadmap
 

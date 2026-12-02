@@ -44,18 +44,26 @@ CHART_Y_MAX: dict[str, int] = {
 
 # --- Forecast ---
 # Baseline strategy for get_forecast()'s predicted curve. One of the keys in
-# `forecast_model._STRATEGIES`:
-#   "same_weekday_mean" — mean per 10-min slot across all historical days that
-#                          share the target day's weekday (e.g. forecasting a
-#                          Monday only averages over past Mondays).
-#   "recent_mean"       — mean per 10-min slot across the last
-#                         FORECAST_RECENT_DAYS days, regardless of weekday.
-# To add a model-based strategy once there's enough data: write a function
-# `(df, target_date) -> dict[str, float]` in forecast_model.py, register it
-# in `_STRATEGIES`, and point this at its key — forecast_model.forecast()
-# itself doesn't change.
-FORECAST_METHOD = "same_weekday_mean"
+# `forecast_model._STRATEGIES` (compare them with `uv run backtest`):
+#   "last_week"                  — the same slot 7 days earlier.
+#   "same_weekday_mean"          — mean per 10-min slot across all past days
+#                                  sharing the target day's weekday.
+#   "recent_mean"                — mean per slot across the last
+#                                  FORECAST_RECENT_DAYS days, any weekday.
+#   "same_term_weekday_median"   — median per slot across the last
+#                                  FORECAST_TERM_WEEKS weeks' same weekday,
+#                                  same term (semester / break).
+#   "same_term_weekday_weighted" — same weekday and term, weighted by
+#                                  FORECAST_WEEK_DECAY ** weeks_ago.
+# To add a strategy: write `(hist, target_date) -> dict[str, float]` in
+# forecast_model.py (hist holds only days before target_date; never call
+# now()), register it in `_STRATEGIES`, and point this at its key.
+# Default: B3 "same_term_weekday_weighted" — lowest backtest MAE at both venues
+# (docs/spec.md §7.1), and the baseline any new model has to beat.
+FORECAST_METHOD = "same_term_weekday_weighted"
 FORECAST_RECENT_DAYS = 30  # window used by the "recent_mean" strategy
+FORECAST_TERM_WEEKS = 6  # window used by "same_term_weekday_median"
+FORECAST_WEEK_DECAY = 0.7  # per-week weight decay for "same_term_weekday_weighted"
 
 _DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 
@@ -66,3 +74,7 @@ CSV_PATH = _DATA_DIR / "occupancy.csv"
 # maintenance, ...) — see closures.py. Hand-edit directly: `date, end_date,
 # reason`, one row per closure range (`end_date` blank means a single day).
 CLOSURES_PATH = _DATA_DIR / "closures.csv"
+
+# Semester date ranges (see academic_calendar.py), so forecast baselines can
+# compare a day only with days of the same term.
+ACADEMIC_CALENDAR_PATH = _DATA_DIR / "academic_calendar.csv"

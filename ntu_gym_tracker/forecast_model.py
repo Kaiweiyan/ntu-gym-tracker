@@ -1,23 +1,33 @@
 """Occupancy forecast: baseline strategies today, a learned model later.
 
 Takes a plain DataFrame prepared by `data_access` (already filtered to one
-venue) — this module owns no CSV/loading logic of its own, so it stays
-testable and swappable independent of the data layer. `forecast()` is the
-entry point `data_access.get_forecast()` delegates to; `slot_means()` is also
-reused by `data_access.get_profile()`'s (non-forecast) average-day chart.
+venue, "ok" readings only) — this module owns no CSV/loading logic of its
+own, so it stays testable and swappable independent of the data layer.
+`forecast()` is the entry point `data_access.get_forecast()` delegates to;
+`baseline()` is what both `forecast()` and `backtest.py` call, so the web
+page and the backtest run exactly the same code; `slot_agg()` is also reused
+by `data_access.get_profile()`'s (non-forecast) average-day chart.
 
-Adding a model-based strategy later: write a `(df, target_date) -> {slot:
-mean}` function and register it in `_STRATEGIES` — `forecast()` itself
-doesn't need to change.
+Adding a strategy: write a `(hist, target_date) -> {slot: value}` function
+and register it in `_STRATEGIES` — `forecast()` itself doesn't need to
+change. `hist` holds only days *before* `target_date`, and a strategy must
+never look at the clock (`now()`): every "last N days/weeks" window counts
+back from `target_date`. That's what makes a backtest honest.
 """
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import date, timedelta
 
 import pandas as pd
 
-from .config import FORECAST_METHOD, FORECAST_RECENT_DAYS
+from .academic_calendar import term_of
+from .config import (
+    FORECAST_METHOD,
+    FORECAST_RECENT_DAYS,
+    FORECAST_TERM_WEEKS,
+    FORECAST_WEEK_DECAY,
+)
 from .hours import SLOT_MINUTES, now_taipei, open_close
 
 
@@ -28,14 +38,16 @@ def empty_forecast() -> dict:
 def forecast(df: pd.DataFrame, day: str = "today") -> dict:
     """Baseline occupancy forecast for `day` ('today' | 'tomorrow'), 10-min slots.
 
-    `df` is one venue's raw "ok" readings. Baseline = `config.FORECAST_METHOD`
-    strategy (see `_STRATEGIES`). The forecast line covers the *whole* day
-    (open→close), including the already-elapsed part, so the dashed baseline
-    sits next to the solid `actual` line wherever both exist — that overlap
-    is what lets a user judge how accurate the forecast has been today, not
-    just what it predicts ahead. `actual` holds real readings up to now
-    (short gaps from a missed scrape are interpolated, see
-    `_fill_short_gaps`); for tomorrow it's empty.
+    `df` is one venue's "ok" readings. Baseline = `config.FORECAST_METHOD`
+    strategy (see `_STRATEGIES`), fed only the days before the target day —
+    today's readings so far go into the `actual` line, never into the
+    baseline. The forecast line covers the *whole* day (open→close),
+    including the already-elapsed part, so the dashed baseline sits next to
+    the solid `actual` line wherever both exist — that overlap is what lets
+    a user judge how accurate the forecast has been today, not just what it
+    predicts ahead. `actual` holds real readings up to now (short gaps from a
+    missed scrape are interpolated, see `_fill_short_gaps`); for tomorrow
+    it's empty.
     """
     if df.empty:
         return empty_forecast()
@@ -44,11 +56,10 @@ def forecast(df: pd.DataFrame, day: str = "today") -> dict:
     target_date = now.date() if day == "today" else now.date() + timedelta(days=1)
     slots = _day_slots(*open_close(target_date.weekday()))
 
-    baseline = _baseline(df, target_date)
+    dates = df["local"].dt.date
+    base = baseline(df.loc[dates < target_date], target_date)
     now_slot = f"{now.hour:02d}:{now.minute // SLOT_MINUTES * SLOT_MINUTES:02d}"
-    actual_by_slot = (
-        slot_means(df.loc[df["local"].dt.date == target_date]) if day == "today" else {}
-    )
+    actual_by_slot = slot_agg(df.loc[dates == target_date]) if day == "today" else {}
 
     actual: list[float | None] = []
     fc: list[float | None] = []
@@ -56,7 +67,7 @@ def forecast(df: pd.DataFrame, day: str = "today") -> dict:
         a = actual_by_slot.get(s)
         past_or_now = day == "today" and s <= now_slot
         actual.append(a if (past_or_now and a is not None) else None)
-        fc.append(baseline.get(s))
+        fc.append(base.get(s))
 
     return {
         "slots": slots,
@@ -66,19 +77,39 @@ def forecast(df: pd.DataFrame, day: str = "today") -> dict:
     }
 
 
-def slot_means(df: pd.DataFrame) -> dict[str, float]:
-    """Mean current_count per 10-min time-of-day slot, over the given rows.
+def baseline(hist: pd.DataFrame, target_date: date, method: str = FORECAST_METHOD) -> dict[str, float]:
+    """{slot: predicted count} for `target_date` from the `method` strategy.
+
+    `hist` must hold only readings from before `target_date`.
+    """
+    try:
+        strategy = _STRATEGIES[method]
+    except KeyError:
+        raise ValueError(
+            f"forecast method {method!r} is not a known strategy; "
+            f"expected one of {list(_STRATEGIES)}"
+        ) from None
+    if hist.empty:
+        return {}
+    return strategy(hist, target_date)
+
+
+def slot_agg(df: pd.DataFrame, how: str = "mean") -> dict[str, float]:
+    """current_count per 10-min time-of-day slot ("HH:MM"), aggregated across
+    the given rows with `how` ("mean" or "median").
 
     Shared by the baselines below and `data_access.get_profile()`'s
     (non-forecast) average-day chart — both are "bucket by time-of-day, then
-    average across days" over a different slice of rows.
+    aggregate across days" over a different slice of rows.
     """
     if df.empty:
         return {}
-    tmp = df.copy()
-    tmp["slot"] = tmp["local"].dt.floor("10min").dt.strftime("%H:%M")
-    g = tmp.groupby("slot")["current_count"].mean().reset_index()
-    return {s: round(float(c), 1) for s, c in zip(g["slot"].tolist(), g["current_count"].tolist())}
+    g = df.groupby(_slot_labels(df))["current_count"].agg(how)
+    return {s: round(float(c), 1) for s, c in g.items()}
+
+
+def _slot_labels(df: pd.DataFrame) -> pd.Series:
+    return df["local"].dt.floor(f"{SLOT_MINUTES}min").dt.strftime("%H:%M")
 
 
 def _day_slots(open_t, close_t) -> list[str]:
@@ -88,33 +119,63 @@ def _day_slots(open_t, close_t) -> list[str]:
     return [f"{m // 60:02d}:{m % 60:02d}" for m in range(start, end + 1, SLOT_MINUTES)]
 
 
-def _baseline_same_weekday_mean(df: pd.DataFrame, target_date) -> dict[str, float]:
-    """Mean per slot over all historical days sharing `target_date`'s weekday."""
-    return slot_means(df.loc[df["weekday"] == target_date.weekday()])
+# --- strategies: (hist, target_date) -> {slot: value} --------------------------
 
 
-def _baseline_recent_mean(df: pd.DataFrame, target_date) -> dict[str, float]:
-    """Mean per slot over the last `FORECAST_RECENT_DAYS` days, any weekday."""
-    cutoff = datetime.now(timezone.utc) - timedelta(days=FORECAST_RECENT_DAYS)
-    return slot_means(df.loc[df["scraped_at"] >= cutoff])
+def _baseline_last_week(hist: pd.DataFrame, target_date: date) -> dict[str, float]:
+    """B0: the same slot exactly 7 days earlier."""
+    return slot_agg(hist.loc[hist["local"].dt.date == target_date - timedelta(days=7)])
+
+
+def _baseline_same_weekday_mean(hist: pd.DataFrame, target_date: date) -> dict[str, float]:
+    """B1: mean per slot over all past days sharing `target_date`'s weekday."""
+    return slot_agg(hist.loc[hist["weekday"] == target_date.weekday()])
+
+
+def _baseline_recent_mean(hist: pd.DataFrame, target_date: date) -> dict[str, float]:
+    """Mean per slot over the `FORECAST_RECENT_DAYS` days before `target_date`, any weekday."""
+    since = target_date - timedelta(days=FORECAST_RECENT_DAYS)
+    return slot_agg(hist.loc[hist["local"].dt.date >= since])
+
+
+def _same_term_weekday(hist: pd.DataFrame, target_date: date) -> pd.DataFrame:
+    """Past rows on `target_date`'s weekday, in the same term (semester/break)."""
+    rows = hist.loc[hist["weekday"] == target_date.weekday()]
+    if rows.empty:
+        return rows
+    dates = rows["local"].dt.date
+    term = term_of(target_date)
+    same_term = dates.map({d: term_of(d) == term for d in dates.unique()})
+    return rows.loc[same_term.astype(bool)]
+
+
+def _baseline_same_term_weekday_median(hist: pd.DataFrame, target_date: date) -> dict[str, float]:
+    """B2: median per slot over the last `FORECAST_TERM_WEEKS` weeks' same weekday, same term."""
+    rows = _same_term_weekday(hist, target_date)
+    since = target_date - timedelta(weeks=FORECAST_TERM_WEEKS)
+    return slot_agg(rows.loc[rows["local"].dt.date >= since], how="median")
+
+
+def _baseline_same_term_weekday_weighted(hist: pd.DataFrame, target_date: date) -> dict[str, float]:
+    """B3: same weekday and term, weighted mean with weight DECAY ** weeks_ago."""
+    rows = _same_term_weekday(hist, target_date)
+    if rows.empty:
+        return {}
+    weeks_ago = rows["local"].dt.date.map(lambda d: (target_date - d).days // 7)
+    w = FORECAST_WEEK_DECAY ** weeks_ago.astype(float)
+    tmp = pd.DataFrame({"slot": _slot_labels(rows), "wc": w * rows["current_count"], "w": w})
+    g = tmp.groupby("slot")[["wc", "w"]].sum()
+    return {s: round(float(r.wc / r.w), 1) for s, r in g.iterrows()}
 
 
 # Registry of forecast baseline strategies, selected by config.FORECAST_METHOD.
 _STRATEGIES = {
+    "last_week": _baseline_last_week,
     "same_weekday_mean": _baseline_same_weekday_mean,
     "recent_mean": _baseline_recent_mean,
+    "same_term_weekday_median": _baseline_same_term_weekday_median,
+    "same_term_weekday_weighted": _baseline_same_term_weekday_weighted,
 }
-
-
-def _baseline(df: pd.DataFrame, target_date) -> dict[str, float]:
-    try:
-        strategy = _STRATEGIES[FORECAST_METHOD]
-    except KeyError:
-        raise ValueError(
-            f"config.FORECAST_METHOD={FORECAST_METHOD!r} is not a known "
-            f"strategy; expected one of {list(_STRATEGIES)}"
-        ) from None
-    return strategy(df, target_date)
 
 
 # A single missed scrape (fetch/parse failure) leaves an isolated None in

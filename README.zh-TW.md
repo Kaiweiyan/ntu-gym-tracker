@@ -30,7 +30,7 @@ FastAPI — JSON API + 網頁（Jinja2 · ECharts · HTMX）
 - **各時段平均人數**：最近 N 天每 10 分鐘時段的平均人數。
 - **休館行事曆**：以月曆格子顯示本月每館登記的休館日。
 - **中文 / 英文與淺色 / 深色模式**：從頁首切換，瀏覽器會記住。
-- **依營業時間收集**：只在開館與閉館那一刻各記一筆 `count=0` 標記（用 `source_status` 區分，訓練時可排除）；
+- **依營業時間收集**：只在開館與閉館那一刻各記一筆 `count=0` 標記（用 `source_status` 區分，平均與預測只用真正的 `ok` 讀數）；
   抓取失敗會記成一列，絕不寫成誤導的 `0`。
 - **手動登記休館**（國定假日、颱風假、整修），每館分開：手動維護的 `data/closures.csv`，收集器每次爬取前都會檢查，
   登記休館的場館當天完全不爬，另一館照常。休館原因（多天的話加日期區間）直接顯示在該館的卡片上。
@@ -158,23 +158,39 @@ uv run daily-check --dry-run             # 只報告會做什麼，不改任何�
 
 設定：crontab 的寫法在 `scripts/run_daily_check.sh` 開頭。需要 `claude` CLI——在 `PATH` 上，或 VS Code 擴充套件內附的那一個（會自動找）。
 
+## 比較預測策略（`backtest`）
+
+預測策略（`forecast_model._STRATEGIES`，由 `config.FORECAST_METHOD` 選擇）用逐日往前推的回測比較：
+學期中的每一天都只用**那天之前**的資料預測，走的是跟網頁完全相同的程式，再跟當天實際記到的人數比對。只讀資料，不改任何檔案。
+預設是回測最準的 `same_term_weekday_weighted`（同學期、同星期幾，越近的週權重越高），新模型要贏過它才換成預設。
+
+```bash
+uv run backtest                                   # 兩館、所有策略
+uv run backtest --venue gym --start 2026-10-05    # 指定場館、起始日
+uv run backtest --strategies last_week,same_term_weekday_median --weekly   # 加印每週 MAE
+```
+
+每館印出各策略的 MAE（平均差幾人）、尖峰時段 MAE、偏差（正數 = 高估）和覆蓋率。學期日期來自
+`data/academic_calendar.csv`（取自教務處的官方行事曆，每學年更新一次），讓策略只跟同學期的日子比較。
+
 ## 專案結構
 
 ```
 ntu_gym_tracker/      # 全部的 Python 程式：
                       #   app（FastAPI：JSON API + 網頁）、collector、daily_check、csv_tool、
-                      #   config、scraper、parser、hours、closures、storage、models、
-                      #   data_access、forecast_model、i18n
+                      #   backtest、config、scraper、parser、hours、closures、academic_calendar、
+                      #   storage、models、data_access、forecast_model、i18n
 templates/ static/    # Jinja2 模板、CSS、分頁圖示
 scripts/              # cron wrapper、systemd unit
 data/                 # occupancy.csv（資料本體）、closures.csv（休館名單）、
-                      # announcements_seen.json（daily-check 讀過的公告）
+                      # announcements_seen.json（daily-check 讀過的公告）、
+                      # academic_calendar.csv（學期日期）
 docs/                 # spec.md（現在的設計 + 專案規則）、plan.md（未定案提案）、
                       # CHANGELOG.md（版本紀錄）、settings.md（設定速查）、git-style.md（commit 格式）
 ```
 
-三個命令列工具註冊在 `pyproject.toml` 的 `[project.scripts]`，`uv sync` 會把它們裝進 venv，
-用 `uv run collector`、`uv run daily-check`、`uv run csv-tool` 執行。
+四個命令列工具註冊在 `pyproject.toml` 的 `[project.scripts]`，`uv sync` 會把它們裝進 venv，
+用 `uv run collector`、`uv run daily-check`、`uv run csv-tool`、`uv run backtest` 執行。
 
 ## 未來規劃
 

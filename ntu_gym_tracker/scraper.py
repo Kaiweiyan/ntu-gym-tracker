@@ -93,9 +93,10 @@ def scrape(scraped_at: str | None = None) -> list[Observation]:
 def zero_observation(venue_id: str, venue_name: str, scraped_at: str, status: str) -> Observation:
     """A single count=0 row, marking an open/close boundary for one venue.
 
-    Used at the opening tick (the site can show a stale non-zero right at open)
-    and the closing tick (curve returns to 0). `status` is "open"/"closed" for
-    provenance; aggregation includes these rows because the count is non-null.
+    Used at the opening tick (the site can show a stale non-zero right at open,
+    so the live card reads 0 instead) and the closing tick. `status` is
+    "open"/"closed"; they're bookkeeping, not measurements, so averages and
+    forecasts (`data_access._readings()`, "ok" only) leave them out.
     We don't hit the site for boundary markers.
     """
     return Observation(
@@ -113,8 +114,8 @@ def closed_observation(venue_id: str, venue_name: str, scraped_at: str, reason: 
     been the opening tick, instead of scraping that venue all day.
 
     None (not 0) is deliberate: it keeps this row excluded from
-    `data_access._occupancy_ok()` (and therefore every historical
-    aggregate/forecast) the same way a fetch/parse error already is — we
+    `data_access._occupancy_ok()` and `_readings()` (and therefore every
+    historical aggregate/forecast) the same way a fetch/parse error already is — we
     didn't observe an occupancy value, we just know why.
     """
     return Observation(

@@ -100,13 +100,25 @@
 
 ## 5. 人數預測（`ntu_gym_tracker/forecast_model.py`、`config.py`）
 
-**目前採用的方式**：`same_weekday_mean`——用「過去所有同星期」的歷史平均當今天/明天的預測基準線（例如預測星期三，就只平均過去所有星期三的資料）。
+**目前採用的方式**：`same_term_weekday_weighted`——只看「同學期、同星期幾」的歷史，越近的週權重越高（例如學期中預測星期三，就用這學期過去的星期三，上週權重 1、前一週 0.7、再前一週 0.49……）。回測兩館都最準，也是之後新模型要超越的基準線。
 
-**另一個已經寫好、隨時可切換的方式**：`recent_mean`——用最近 N 天（目前設 30 天，`config.FORECAST_RECENT_DAYS`）的 rolling 平均，不分星期幾。
+**已經寫好、隨時可切換的方式**（`config.FORECAST_METHOD` 選一個）：
 
-**要切換**：改 `config.py` 的 `FORECAST_METHOD = "same_weekday_mean"` 成 `"recent_mean"` 即可，不用動其他程式碼。
+| 策略 | 方法 | 相關設定 |
+| --- | --- | --- |
+| `last_week` | 7 天前同時段的人數 | — |
+| `same_weekday_mean` | 所有歷史同星期幾的平均，不分學期 | — |
+| `recent_mean` | 最近 N 天的平均，不分星期 | `FORECAST_RECENT_DAYS` = 30 |
+| `same_term_weekday_median` | 同學期、同星期幾、最近 K 週的中位數 | `FORECAST_TERM_WEEKS` = 6 |
+| `same_term_weekday_weighted`（目前） | 同學期、同星期幾，越近的週權重越高 | `FORECAST_WEEK_DECAY` = 0.7（每早一週權重乘 0.7） |
 
-**未來要加新方法**（例如真的訓練一個模型）：在 `forecast_model.py` 寫一個 `(df, target_date) -> {時段: 平均值}` 的函式，註冊進 `_STRATEGIES` 這個字典，再把 `FORECAST_METHOD` 指向新的名字。
+「同學期」是看 `data/academic_calendar.csv` 的學期起訖（從教務處行事曆抄來，每學年要更新一次）。
+
+**要比較哪個比較準**：`uv run backtest`（加 `--weekly` 看每週）。它用每天**之前**的資料預測那天，再跟實際人數比，印出平均差幾人。
+
+**要切換**：改 `config.py` 的 `FORECAST_METHOD` 即可，不用動其他程式碼。
+
+**未來要加新方法**（例如真的訓練一個模型）：在 `forecast_model.py` 寫一個 `(hist, target_date) -> {時段: 預測值}` 的函式（`hist` 只有目標日之前的資料，不能看現在時間），註冊進 `_STRATEGIES` 這個字典，`uv run backtest` 就會自動把它一起比較。
 
 **其他預測相關的小設定**：
 - 小缺口自動補值：連續漏爬最多 2 格（20 分鐘）會用左右兩側的真實值內插；超過就留空，不假裝有資料（`forecast_model.MAX_INTERP_GAP_SLOTS`）。
@@ -120,6 +132,7 @@
 | --- | --- | --- |
 | `data/occupancy.csv` | 逐筆人數資料（長格式，一列=一個場館一個時間點） | 會，當作離機備份 |
 | `data/closures.csv` | 手動休館名單 | 會 |
+| `data/academic_calendar.csv` | 學期起訖日（給預測分學期用） | 會 |
 | `data/occupancy.csv.bak.<時間戳>` | `csv-tool` 修改資料前的自動備份 | 不會（`.gitignore` 排除），單純本機救援用 |
 
 `occupancy.csv` 裡目前用到的 `source_status` 分類：
@@ -127,7 +140,7 @@
 | 值 | 意思 | 計入統計/預測？ |
 | --- | --- | --- |
 | `ok` | 正常爬到的真實人數 | 計入 |
-| `open` / `closed` | 開/關館那一刻的 0 人標記 | 計入（讓圖表曲線能歸零） |
+| `open` / `closed` | 開/關館那一刻的 0 人標記 | 不計入（只讓即時卡片在開館那一刻顯示 0） |
 | `fetch_error: ...` | 網站連不上 | 不計入（人數欄位是空的） |
 | `parse_error: ...` | 抓到頁面但解析失敗（可能網站改版） | 不計入 |
 | `venue_closed: <原因>` | 手動登記的休館期間 | 不計入 |

@@ -46,7 +46,7 @@ collector（24/7，每 10 分鐘）──寫入──▶ data/occupancy.csv ─�
 ### 1.1 專案結構與指令
 
 所有 Python 程式都在 `ntu_gym_tracker/` 這個 package 裡，root 只放設定檔和資料夾。
-三個命令列工具在 `pyproject.toml` 的 `[project.scripts]` 註冊成指令（`uv sync` 時安裝到 `.venv/bin/`），
+四個命令列工具在 `pyproject.toml` 的 `[project.scripts]` 註冊成指令（`uv sync` 時安裝到 `.venv/bin/`），
 所以要有 `[build-system]`（hatchling），讓 uv 把專案當成 package 以 editable 模式安裝。
 
 | 指令 | 進入點 | 用途 |
@@ -54,11 +54,12 @@ collector（24/7，每 10 分鐘）──寫入──▶ data/occupancy.csv ─�
 | `uv run collector` / `uv run collector --once` | `ntu_gym_tracker.collector:main` | 收集器（常駐 / 只跑一輪） |
 | `uv run daily-check` / `uv run daily-check --dry-run` | `ntu_gym_tracker.daily_check:main` | 自動登記清潔日、檢查休館公告 |
 | `uv run csv-tool <schema\|query\|exec> ...` | `ntu_gym_tracker.csv_tool:main` | 用 SQL 手動修改 CSV |
+| `uv run backtest` | `ntu_gym_tracker.backtest:main` | 回測比較預測策略（第 7.1 節） |
 | `uv run uvicorn ntu_gym_tracker.app:app` | `ntu_gym_tracker.app:app` | 網頁（ASGI app，由 uvicorn 啟動） |
 
 ```
-ntu_gym_tracker/   # 全部 Python：app, collector, daily_check, csv_tool + config, hours, closures,
-                   #   scraper, parser, storage, models, data_access, forecast_model, i18n
+ntu_gym_tracker/   # 全部 Python：app, collector, daily_check, csv_tool, backtest + config, hours, closures,
+                   #   academic_calendar, scraper, parser, storage, models, data_access, forecast_model, i18n
 templates/ static/ # 網頁模板與 CSS、圖示（app.py 以絕對路徑找到它們，跟啟動時的工作目錄無關）
 scripts/           # cron wrapper、systemd unit
 data/ docs/ logs/  # 資料、文件、執行紀錄（logs 不進 git）
@@ -107,8 +108,8 @@ data/ docs/ logs/  # 資料、文件、執行紀錄（logs 不進 git）
    | 日 | 09:00–18:00 |
 
    非營業時間完全不爬，**只有開館與閉館那一刻**各寫一筆 `current_count=0` 的標記
-   （`source_status` 為 `open` / `closed`）。這樣圖表曲線在閉館時能回到 0、開館時不會殘留前一天的數字，
-   又不必把每個非營業時段都補 0（那會拉低平均）。
+   （`source_status` 為 `open` / `closed`）。標記記錄開館、閉館的時刻，也讓即時卡片在開館那一刻顯示 0，
+   不會殘留前一天的數字；但它不是量到的人數，所以**不計入平均、預測與圖表**（第 4 節）。
 3. **爬取**：一次抓首頁就能拿到所有場館，所以只要有任何一館開著就會抓；休館中的場館即使頁面有數字也會被濾掉。
    所有場館都休館時才完全不抓。
 
@@ -133,6 +134,7 @@ data/ docs/ logs/  # 資料、文件、執行紀錄（logs 不進 git）
 | `occupancy.csv` | 人數紀錄，只會往後加。長格式：一列 = 一個場館的一個時間點 | 是（當作異地備份） |
 | `closures.csv` | 手動休館名單（第 5 節） | 是 |
 | `announcements_seen.json` | `daily-check` 已處理過的公告編號 | 是 |
+| `academic_calendar.csv` | 學校行事曆對照表（第 4.1 節） | 是 |
 | `*.csv.bak.<時間戳>` | 修改 `occupancy.csv` 前的自動備份 | 否（`.gitignore`） |
 
 不使用資料庫，CSV 就是資料來源。
@@ -144,14 +146,32 @@ data/ docs/ logs/  # 資料、文件、執行紀錄（logs 不進 git）
 | 值 | 意思 | `current_count` | 計入平均與預測 |
 | --- | --- | --- | --- |
 | `ok` | 正常抓到的人數 | 數字 | 是 |
-| `open` / `closed` | 開館、閉館那一刻的標記 | 0 | 是（見第 11 節已知限制） |
+| `open` / `closed` | 開館、閉館那一刻的標記 | 0 | 否（只用於即時卡片） |
 | `fetch_error: ...` | 網站連不上 | 空 | 否 |
 | `parse_error: ...` | 抓到頁面但解析失敗（可能是網站改版） | 空 | 否 |
 | `venue_closed: <原因>` | 登記休館的那一天 | 空 | 否 |
 | `sensor_error: <原因>` | 場館有開但現場計數器故障（只由人工標記，程式不會產生） | 空 | 否 |
 
-`current_count` 為空的列一律在讀取時被 `data_access._occupancy_ok()` 排除，
-所以新增一種「這筆不算」的狀態時，下游不必再加過濾邏輯。
+讀取時分兩種（`data_access.py`）：
+
+- `_occupancy_ok()`：`current_count` 不為空的列（`ok` 和開/閉館標記），只給即時卡片和場館列表用。
+- `_readings()`：只有 `source_status == "ok"` 的列，平均人數圖、預測和回測一律用這個。
+  計數用的是白名單，所以新增任何一種「這筆不算」的狀態時，下游不必再加過濾邏輯。
+
+### 4.1 學校行事曆（`data/academic_calendar.csv`、`ntu_gym_tracker/academic_calendar.py`）
+
+學期中和寒暑假的人數規律完全不同（健身中心暑假平均約 45 人、學期中約 65 人），所以預測的基準線要分學期算。
+學期不在休館名單裡（場館照常開），另外手動維護一份對照表：
+
+```csv
+date,end_date,kind,note
+2026-09-07,2026-12-25,semester,115-1
+```
+
+- 目前只有 `kind = semester`：從「上課開始」到「期末考試結束」（含考試週，學生仍在校）。
+  不在任何 `semester` 區間內的日子一律當作 `break`（寒暑假）。之後要加考試週等其他 `kind` 時再擴充。
+- `term_of(d)` 回傳 `"semester"` 或 `"break"`。
+- 日期來源是教務處的官方行事曆（`https://www.aca.ntu.edu.tw/w/aca/calendar`），每學年更新一次。
 
 ---
 
@@ -261,26 +281,60 @@ JSON API 不分語言；HTML 頁面依 `lang` cookie 輸出中文或英文（第
 
 - **快取**：`_load_csv()` 以檔案 mtime 為 key 快取解析好的 DataFrame（讀檔、解析、UTC 轉台北、算星期與小時），
   收集器寫入後才重算。之後的聚合（dropna / groupby）不快取，以目前資料量都在毫秒以下。
-- **`_occupancy_ok()`**：保留有人數的列（`ok` 和開/閉館的 0 標記），去掉人數為空的列。
+- **`_occupancy_ok()` / `_readings()`**：即時卡片和場館列表用前者（含開/閉館標記），
+  平均人數圖與預測用後者（只有 `ok`），見第 4 節。所以圖表的線從開館後第一格（如 08:10）開始、
+  到閉館前最後一格（如 21:50）結束，頭尾不補 0。
 - **忙碌度**（`get_current`）：跟該場館**自己的最適人數**比——`quiet`（< 50%）、`normal`（50–100%）、
   `busy`（> 100%）。回答的是「現在擠不擠」，不是「比平常這個時段擠嗎」。
 - **預測**（`forecast_model.py`）：
   - 所有預測邏輯都在這裡；`data_access.get_forecast()` 只負責取出該場館的資料再呼叫
     `forecast_model.forecast(df, day)`。`forecast_model` 不讀檔，方便替換與測試。
   - 基準線由 `config.FORECAST_METHOD` 選 `forecast_model._STRATEGIES` 裡的一個：
-    - `same_weekday_mean`（預設）：過去所有同星期幾的日子，每個時段的平均。
-    - `recent_mean`：最近 `FORECAST_RECENT_DAYS`（30）天每個時段的平均，不分星期。
-  - 要加新方法：寫一個 `(df, target_date) -> {時段: 平均}` 的函式並註冊進 `_STRATEGIES`，`forecast()` 本身不用改。
+
+    | 策略 | 代號 | 方法 |
+    | --- | --- | --- |
+    | `last_week` | B0 | 7 天前同時段的人數 |
+    | `same_weekday_mean` | B1 | 過去所有同星期幾的日子，每個時段的平均，不分學期 |
+    | `recent_mean` | — | 最近 `FORECAST_RECENT_DAYS`（30）天每個時段的平均，不分星期 |
+    | `same_term_weekday_median` | B2 | 跟目標日同學期（第 4.1 節）、同星期幾、最近 `FORECAST_TERM_WEEKS`（6）週的中位數 |
+    | `same_term_weekday_weighted`（預設） | B3 | 同學期、同星期幾的加權平均，權重 `FORECAST_WEEK_DECAY`（0.7）^ 相隔週數 |
+
+  - 要加新方法：寫一個 `(hist, target_date) -> {時段: 預測}` 的函式並註冊進 `_STRATEGIES`，`forecast()` 本身不用改。
+  - **策略不能偷看未來**：`forecast()` 只把**目標日之前**的資料（`hist`）傳給策略，策略也不能呼叫
+    `now()`，所有「最近 N 天 / N 週」都從 `target_date` 往回算。這樣同一個策略在網頁和回測（第 7.1 節）的行為完全相同。
+    （預測今天時，今天已經發生的資料只用在「實際」那條線，不進基準線。）
   - 預測線畫**整天**（不只畫「現在之後」），讓實際值和預測重疊，使用者能直接看出準不準。
   - 實際值中 ≤ 2 格（20 分鐘）的缺口線性內插（`_fill_short_gaps`，`MAX_INTERP_GAP_SLOTS`）；更長的缺口是真的故障，留空。
   - 顯示的數字一律四捨五入成整數（`_round_ints`）。
-  - `slot_means()`（以 10 分鐘時段平均）也被 `data_access.get_profile()` 拿來算平均人數圖。
+  - `slot_agg()`（以 10 分鐘時段做平均或中位數）也被 `data_access.get_profile()` 拿來算平均人數圖。
 - **休館顯示**：手動休館是每館各自的，營業時間是兩館共用的，所以分兩塊：
   - `app._venue_closures()`：今天的 `{venue_id: {reason, range, multi_day}}`，顯示在**該場館的卡片上**
     （「休館中」+ 原因，多天時再加日期區間）。即使在營業時間內也照樣顯示——國定假日下午兩點應該說明原因。
   - `app._scheduled_closure()`：一般非營業時間，頁面上方一條「🌙 目前非開放時間」橫幅，兩館共用。
   - 卡片沒有手動休館時：非營業時間顯示通用的「休館中」（沒有原因與日期），營業時間顯示人數與忙碌度。
     休館中的卡片不顯示「0 人」。
+
+### 7.1 回測（`uv run backtest`、`ntu_gym_tracker/backtest.py`）
+
+比較各預測策略的固定尺。目前只評估**整天預測**；短期預測（方法 A）的評估之後再加，見 `docs/plan.md`。
+
+```bash
+uv run backtest                                  # 兩館、所有策略、所有學期中的日子
+uv run backtest --venue gym --start 2026-10-05   # 指定場館、起始日
+uv run backtest --strategies last_week,same_term_weekday_median --weekly
+```
+
+- **逐日往前推**：對每個測試日 D，用 `forecast_model.baseline(hist, D, method)` 預測，`hist` 只有 D 之前的
+  `ok` 讀數——跟網頁上的預測走同一條路。
+- **測試日**：該場館有 `ok` 讀數、而且 `term_of(D) == "semester"` 的日子（休館日、計數器故障日自然沒有 `ok` 讀數）。
+  `--start` / `--end` 可以再縮小範圍。
+- **真實值**：當天每個 10 分鐘時段的 `ok` 讀數；開/閉館標記、缺資料的時段不計分。
+- **公平比較**：只在**所有被比較的策略都有預測**的時段計分（歷史太少時某些策略沒有值），並列出各策略的覆蓋率。
+- **輸出**（每館一張表）：MAE、尖峰 MAE（真實值在該館測試期間前 25% 的時段）、偏差（預測 − 真實的平均，正數 = 高估）、
+  覆蓋率、計分時段數。`--weekly` 再加每週 MAE 的表，用來看「大多數週有沒有變差」。
+- **要超越的基準線**：B3 `same_term_weekday_weighted`（也是預設）。第一次回測（2026-12-01）兩館都最準：
+  健身中心 MAE 14.4、游泳池 6.4（B1 是 18.0 / 6.9）。新模型要在回測贏過它才換成預設。
+- 只讀資料、不寫任何檔案。
 
 ---
 
@@ -369,9 +423,9 @@ JSON API 不分語言；HTML 頁面依 `lang` cookie 輸出中文或英文（第
 
 ## 11. 已知限制
 
-- `get_profile()` / `get_forecast()` 的平均也算進了開/閉館的 0 標記，所以每天第一個和最後一個時段的平均永遠是 0。
-  （修正方式的提案見 `docs/plan.md`。）
-- `same_weekday_mean` 在歷史資料少的星期，某些時段可能沒有值，會隨資料累積補上。
+- 基準線策略在歷史資料少的星期，某些時段可能沒有值，會隨資料累積補上。
+- 學校行事曆只有學期起訖，還沒有考試週等資訊；每學年要手動更新。
+- 回測只評估整天預測。
 - 沒有自動化測試。
 - 計數器故障不會被自動偵測（第 10 節）。
 - 自動檢查會 commit 但不 push，GitHub 上的資料會落後工作站，需要手動 push。

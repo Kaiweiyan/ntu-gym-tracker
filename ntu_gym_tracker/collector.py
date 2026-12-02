@@ -42,7 +42,7 @@ def run_once() -> None:
 
     if not is_open(now):
         # At the exact closing tick, record a count=0 row per venue that was
-        # actually open today so its curve returns to 0; a venue under
+        # actually open today (bookkeeping only); a venue under
         # manual closure never had a session, so it gets no closing marker.
         # Otherwise we're fully closed, so skip.
         if is_closing_tick(now):

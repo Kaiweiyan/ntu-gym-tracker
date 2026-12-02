@@ -73,7 +73,7 @@ def is_closing_tick(dt: datetime | None = None) -> bool:
     """True for the single ~10-min tick at closing time.
 
     The venue is already "closed" at the exact close time, so this lets the
-    collector record one count=0 row right at close (curve returns to 0) instead
+    collector record one count=0 marker row right at close instead
     of just skipping. Only the first slot at/after the close time qualifies.
     """
     dt = dt or now_taipei()
